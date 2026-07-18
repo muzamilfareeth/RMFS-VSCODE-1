@@ -35,7 +35,7 @@ class Shelf(Cell):
 		"""Validate the shelf and normalize its cell type."""
 
 		self.cell_type = CellType.REQUIRED_SHELF if self.is_required else CellType.SHELF
-		super().__post_init__()
+		Cell.__post_init__(self)  # Call the base class validation
 
 	@property
 	def is_storage_location(self) -> bool:
