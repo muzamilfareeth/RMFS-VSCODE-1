@@ -63,6 +63,9 @@ class SimulationEngine:
         self.statistics: SimulationStatistics = SimulationStatistics()
         self.task_transition_service: TaskTransitionService = TaskTransitionService()
         self.phase_duration_service: PhaseDurationService = PhaseDurationService()
+        self._active_tasks: dict[str, Task] = {}
+        self._active_robot_assignments: dict[str, Task] = {}
+        self._assigned_shelves: set[str] = set()
 
         for robot in self.warehouse.robots:
             self.statistics.register_robot(robot.robot_id)
@@ -235,6 +238,65 @@ class SimulationEngine:
                 return station
 
         raise ValueError(f"station not found: {station_id}")
+
+    def _reserve_robot(self, task: Task) -> None:
+        """Reserve the task's robot for future execution."""
+
+        if task.robot_id is None:
+            raise ValueError("task must have a robot_id before reservation")
+        if task.robot_id in self._active_robot_assignments:
+            raise ValueError(f"robot already reserved: {task.robot_id}")
+
+        self._active_robot_assignments[task.robot_id] = task
+
+    def _register_active_task(self, task: Task) -> None:
+        """Register a task as active for future parallel execution."""
+
+        if task.task_id in self._active_tasks:
+            raise ValueError(f"task already active: {task.task_id}")
+
+        self._active_tasks[task.task_id] = task
+
+    def _remove_active_task(self, task_id: str) -> None:
+        """Remove a task from the active-task registry."""
+
+        self._active_tasks.pop(task_id, None)
+
+    def _is_task_active(self, task_id: str) -> bool:
+        """Return whether a task is currently registered as active."""
+
+        return task_id in self._active_tasks
+
+    def _release_robot(self, robot_id: str) -> None:
+        """Release a robot from its active task reservation."""
+
+        self._active_robot_assignments.pop(robot_id, None)
+
+    def _reserve_shelf(self, shelf_id: str) -> None:
+        """Reserve a shelf for one future task."""
+
+        if shelf_id in self._assigned_shelves:
+            raise ValueError(f"shelf already reserved: {shelf_id}")
+
+        self._assigned_shelves.add(shelf_id)
+
+    def _release_shelf(self, shelf_id: str) -> None:
+        """Release a shelf from its active task reservation."""
+
+        self._assigned_shelves.discard(shelf_id)
+
+    def _robot_is_available(self, robot: Robot) -> bool:
+        """Return whether a robot is idle and has no active assignment."""
+
+        return (
+            robot.status is RobotStatus.IDLE
+            and robot.robot_id not in self._active_robot_assignments
+        )
+
+    def _shelf_is_assigned(self, shelf_id: str) -> bool:
+        """Return whether a shelf has an active task reservation."""
+
+        return shelf_id in self._assigned_shelves
 
     def _advance_time(self, seconds: float) -> None:
         """Advance the global simulation clock by a non-negative duration."""

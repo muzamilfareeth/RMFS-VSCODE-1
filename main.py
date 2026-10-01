@@ -6,7 +6,7 @@ from simulation.reporting import SimulationReport
 from visualization.warehouse_visualizer import WarehouseVisualizer
 
 loader = ExcelLoader()
-warehouse = loader.load("data/report_test.xlsx")
+warehouse = loader.load("data/static-area-splitup.xlsx")
 
 required_shelves = [shelf for shelf in warehouse.shelves if shelf.is_required]
 picking_stations = [
