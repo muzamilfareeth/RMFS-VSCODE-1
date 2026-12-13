@@ -451,6 +451,7 @@ class SimulationEngine:
 
         if task.phase is TaskPhase.SHELF_PICKED:
             task.shelf_is_carried = True
+            self.path_finder.set_shelf_carried(shelf, True)
             self._record_event("shelf_picked")
             to_station = self.path_finder.find_path(robot.position, station.position)
             if not to_station.found:
@@ -473,6 +474,7 @@ class SimulationEngine:
         if task.phase is TaskPhase.MOVING_TO_STATION:
             shelf.row = station.row
             shelf.column = station.column
+            self.path_finder.set_shelf_carried(shelf, False)
             self._transition_task(task)
             self._record_event("station_reached")
             self._transition_task(task)
@@ -491,6 +493,7 @@ class SimulationEngine:
         if task.phase is TaskPhase.SERVICING:
             task.service_completed_at = self.simulation_time
             self.statistics.record_service_time(robot.robot_id, self.service_duration)
+            self.path_finder.set_shelf_carried(shelf, True)
             self._record_event("service_completed")
             to_original_position = self.path_finder.find_path(
                 station.position,
@@ -515,6 +518,7 @@ class SimulationEngine:
 
         if task.phase is TaskPhase.RETURNING_SHELF:
             shelf.row, shelf.column = task.original_shelf_position
+            self.path_finder.set_shelf_carried(shelf, False)
             self._transition_task(task)
             self._schedule_task(
                 task,

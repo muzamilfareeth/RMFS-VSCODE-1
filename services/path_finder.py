@@ -10,6 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TypeAlias
 
+from models.shelf import Shelf
 from models.warehouse import Warehouse
 
 
@@ -55,10 +56,35 @@ class PathFinder:
         """Initialize a path finder for the given warehouse."""
 
         self.warehouse = warehouse
-        self._shelf_positions: frozenset[Position] = frozenset(
-            shelf.position for shelf in warehouse.shelves
-        )
+        self._shelf_positions: frozenset[Position] = frozenset()
+        self._carried_shelf_objects: set[int] = set()
         self._path_cache: dict[tuple[Position, Position], PathResult] = {}
+        self.invalidate()
+
+    def invalidate(self) -> None:
+        """Rebuild walkability from current shelf positions.
+
+        Shelves that are currently carried by a robot are excluded from the
+        obstacle set because their original cell is empty. Cached routes are
+        cleared because the grid may have changed.
+        """
+
+        self._shelf_positions = frozenset(
+            shelf.position
+            for shelf in self.warehouse.shelves
+            if id(shelf) not in self._carried_shelf_objects
+        )
+        self._path_cache.clear()
+
+    def set_shelf_carried(self, shelf: Shelf, carried: bool) -> None:
+        """Mark a shelf as carried or placed and refresh walkability."""
+
+        shelf_key = id(shelf)
+        if carried:
+            self._carried_shelf_objects.add(shelf_key)
+        else:
+            self._carried_shelf_objects.discard(shelf_key)
+        self.invalidate()
 
     def find_path(self, start: Position, goal: Position) -> PathResult:
         """Find the shortest walkable path from ``start`` to ``goal``.
