@@ -2,55 +2,69 @@
 
 from __future__ import annotations
 
+import heapq
+
 from simulation.scheduled_task import ScheduledTask
 
 
 class EventScheduler:
-    """Manage future task events using a simple list-based scheduler."""
+    """Manage future task events using a binary heap.
+
+    Events are ordered by their scheduled time and, for equal times, by the
+    order in which they were scheduled. The earlier list implementation kept
+    the same ordering but scanned the whole list on every operation, which
+    becomes expensive once per-cell movement produces many events per second.
+    """
 
     def __init__(self) -> None:
         """Initialize an empty event scheduler."""
 
-        self._scheduled_tasks: list[ScheduledTask] = []
+        self._heap: list[tuple[float, int, ScheduledTask]] = []
+        self._scheduled_task_ids: set[str] = set()
+        self._sequence: int = 0
 
     def schedule(self, task: ScheduledTask) -> None:
         """Add a scheduled task, rejecting duplicate task identifiers."""
 
-        if any(
-            scheduled_task.task.task_id == task.task.task_id
-            for scheduled_task in self._scheduled_tasks
-        ):
-            raise ValueError(f"task already scheduled: {task.task.task_id}")
+        task_id = task.task.task_id
+        if task_id in self._scheduled_task_ids:
+            raise ValueError(f"task already scheduled: {task_id}")
 
-        self._scheduled_tasks.append(task)
+        heapq.heappush(
+            self._heap,
+            (task.next_event_time, self._sequence, task),
+        )
+        self._sequence += 1
+        self._scheduled_task_ids.add(task_id)
 
     def pending_count(self) -> int:
         """Return the number of scheduled tasks waiting to be processed."""
 
-        return len(self._scheduled_tasks)
+        return len(self._heap)
 
     def next_event_time(self) -> float | None:
         """Return the earliest scheduled event time, if any."""
 
-        if not self._scheduled_tasks:
+        if not self._heap:
             return None
 
-        return min(task.next_event_time for task in self._scheduled_tasks)
+        return self._heap[0][0]
 
     def pop_ready_tasks(self, current_time: float) -> tuple[ScheduledTask, ...]:
-        """Remove and return all tasks ready at ``current_time``."""
+        """Remove and return all tasks ready at ``current_time``.
 
-        ready_tasks = tuple(
-            task
-            for task in self._scheduled_tasks
-            if task.is_ready(current_time)
-        )
-        self._scheduled_tasks = [
-            task
-            for task in self._scheduled_tasks
-            if not task.is_ready(current_time)
-        ]
-        return ready_tasks
+        Ready tasks are returned in scheduled-time order and then in
+        scheduling order, matching the deterministic behavior of the previous
+        list-based implementation.
+        """
+
+        ready_tasks: list[ScheduledTask] = []
+        while self._heap and self._heap[0][0] <= current_time:
+            _, _, scheduled_task = heapq.heappop(self._heap)
+            self._scheduled_task_ids.discard(scheduled_task.task.task_id)
+            ready_tasks.append(scheduled_task)
+
+        return tuple(ready_tasks)
 
     def advance_time(self) -> float | None:
         """Return the next scheduled event time without changing state."""
