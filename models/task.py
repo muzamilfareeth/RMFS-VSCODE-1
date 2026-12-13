@@ -47,6 +47,9 @@ class Task:
         shelf_is_carried: Whether the shelf is currently being carried.
         service_duration: Required picking service duration in simulation time.
         failure_reason: Explanation for a failed task, if applicable.
+        queue_wait_started_at: When the task first found its station busy, if
+            it has waited at all.
+        queue_wait_time: Accumulated time spent waiting in station queues.
     """
 
     task_id: str
@@ -65,3 +68,5 @@ class Task:
     service_completed_at: float | None = None
     completed_at: float | None = None
     failed_at: float | None = None
+    queue_wait_started_at: float | None = None
+    queue_wait_time: float = 0.0

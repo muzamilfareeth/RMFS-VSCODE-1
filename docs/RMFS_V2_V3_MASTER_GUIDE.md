@@ -73,7 +73,7 @@ Task definition:
 1. Robot moves to shelf.
 2. Lift shelf (3 sec).
 3. Move shelf to picking station.
-4. Service at station (10 sec).
+4. Service at station (15 sec).
 5. Return shelf to original location.
 6. Place shelf back (3 sec).
 

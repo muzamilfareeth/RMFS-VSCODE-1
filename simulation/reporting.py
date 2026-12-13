@@ -15,6 +15,17 @@ class RobotReport:
     total_distance_travelled: float
     tasks_completed: int
     total_service_time: float
+    total_queue_wait_time: float
+
+
+@dataclass(frozen=True, slots=True)
+class StationReport:
+    """Represent a read-only report snapshot for one station."""
+
+    station_id: str
+    total_queue_wait_time: float
+    total_service_time: float
+    utilization: float
 
 
 class SimulationReport:
@@ -40,6 +51,11 @@ class SimulationReport:
 
         return self.statistics.total_distance()
 
+    def total_queue_wait(self) -> float:
+        """Return the total station queue waiting time."""
+
+        return self.statistics.total_queue_wait()
+
     def throughput(self) -> float:
         """Return completed tasks per unit of simulation time."""
 
@@ -54,8 +70,25 @@ class SimulationReport:
                 total_distance_travelled=statistics.total_distance_travelled,
                 tasks_completed=statistics.tasks_completed,
                 total_service_time=statistics.total_service_time,
+                total_queue_wait_time=statistics.total_queue_wait_time,
             )
             for statistics in self.statistics.all_robot_statistics()
+        )
+
+    def station_reports(self) -> tuple[StationReport, ...]:
+        """Return report snapshots for all registered stations."""
+
+        return tuple(
+            StationReport(
+                station_id=statistics.station_id,
+                total_queue_wait_time=statistics.total_queue_wait_time,
+                total_service_time=statistics.total_service_time,
+                utilization=self.statistics.station_utilization(
+                    statistics.station_id,
+                    self.simulation_time,
+                ),
+            )
+            for statistics in self.statistics.all_station_statistics()
         )
 
     def print_report(self) -> None:
@@ -69,6 +102,8 @@ class SimulationReport:
         print()
         print(f"Total Distance Travelled: {self.total_distance()}")
         print()
+        print(f"Total Queue Wait Time: {self.total_queue_wait()}")
+        print()
         print(f"Throughput: {self.throughput():.4f} tasks/sec")
         print()
         print("----- Robot Statistics -----")
@@ -79,4 +114,15 @@ class SimulationReport:
             print(f"Distance Travelled: {report.total_distance_travelled}")
             print(f"Tasks Completed: {report.tasks_completed}")
             print(f"Service Time: {report.total_service_time}")
+            print(f"Queue Wait Time: {report.total_queue_wait_time}")
+            print()
+
+        print("----- Station Statistics -----")
+        print()
+
+        for report in self.station_reports():
+            print(f"Station: {report.station_id}")
+            print(f"Queue Wait Time: {report.total_queue_wait_time}")
+            print(f"Service Time: {report.total_service_time}")
+            print(f"Utilization: {report.utilization:.4f}")
             print()

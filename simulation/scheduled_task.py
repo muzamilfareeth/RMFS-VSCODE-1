@@ -4,15 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from models.task import Task
+from models.task import Task, TaskPhase
 
 
 @dataclass(slots=True)
 class ScheduledTask:
-    """Represent a task scheduled for a future simulation time."""
+    """Represent a task scheduled for a future simulation time.
+
+    ``expected_phase`` records the lifecycle phase the task should be in when
+    the event fires. Callers can ignore stale events when the task has already
+    moved on, which is important when a queued robot starts service before its
+    next queue re-evaluation is due.
+    """
 
     task: Task
     next_event_time: float
+    expected_phase: TaskPhase | None = None
 
     def __post_init__(self) -> None:
         """Validate the scheduled event time."""

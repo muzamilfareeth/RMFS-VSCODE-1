@@ -14,7 +14,7 @@ class PhaseDurationService:
         *,
         movement_distance: int = 0,
         lift_duration: float = 3.0,
-        service_duration: float = 10.0,
+        service_duration: float = 15.0,
     ) -> float:
         """Return the simulation duration associated with a task phase.
 

@@ -73,6 +73,30 @@ class EventSchedulerTest(unittest.TestCase):
 
         self.assertEqual(scheduler.pending_count(), 1)
 
+    def test_cancelled_event_is_not_popped(self) -> None:
+        scheduler = EventScheduler()
+        _schedule(scheduler, "T-A", 1.0)
+        _schedule(scheduler, "T-B", 2.0)
+
+        self.assertTrue(scheduler.cancel("T-A"))
+        self.assertFalse(scheduler.cancel("T-A"))
+        self.assertEqual(scheduler.pending_count(), 1)
+        self.assertEqual(scheduler.advance_time(), 2.0)
+
+        ready = scheduler.pop_ready_tasks(5.0)
+
+        self.assertEqual([scheduled.task.task_id for scheduled in ready], ["T-B"])
+
+    def test_cancelled_task_can_be_scheduled_again(self) -> None:
+        scheduler = EventScheduler()
+        _schedule(scheduler, "T-A", 1.0)
+        scheduler.cancel("T-A")
+        _schedule(scheduler, "T-A", 3.0)
+
+        ready = scheduler.pop_ready_tasks(5.0)
+
+        self.assertEqual([scheduled.task.task_id for scheduled in ready], ["T-A"])
+
     def test_empty_scheduler_reports_no_time(self) -> None:
         scheduler = EventScheduler()
 
