@@ -18,6 +18,7 @@ from models.task import Position, Task, TaskPhase
 from models.warehouse import Warehouse
 
 from simulation.event_scheduler import EventScheduler
+from simulation.motion import MovementEvent
 from simulation.phase_duration import PhaseDurationService
 from simulation.scheduled_task import ScheduledTask
 from simulation.statistics import SimulationStatistics
@@ -30,12 +31,10 @@ from .path_finder import PathFinder
 class SimulationEngine:
     """Coordinate RMFS task execution through explicit service boundaries.
 
-    The engine owns orchestration state and configuration. It will later
-    coordinate task lifecycle transitions, robot assignment, station
-    selection, path requests, simulation time, and domain-state updates.
-
-    It does not implement BFS, robot movement, event recording, PPO, or
-    statistics calculation.
+    The engine owns orchestration state: task lifecycle transitions, robot
+    assignment, station selection, per-cell movement and occupancy, station
+    queues, simulation time, and event recording. Route calculation, phase
+    duration rules, statistics, and reporting remain in their own services.
 
     Args:
         warehouse: Current physical RMFS warehouse state.
@@ -43,6 +42,8 @@ class SimulationEngine:
         lift_duration: Time required to lift a shelf, in simulation seconds.
         service_duration: Time required for station service, in simulation
             seconds.
+        deadlock_timeout: How long a robot may be blocked before rerouting,
+            in simulation seconds.
     """
 
     def __init__(
@@ -51,6 +52,7 @@ class SimulationEngine:
         path_finder: PathFinder,
         lift_duration: float = 3.0,
         service_duration: float = 15.0,
+        deadlock_timeout: float = 15.0,
     ) -> None:
         """Initialize the simulation engine dependencies and configuration."""
 
@@ -58,6 +60,7 @@ class SimulationEngine:
         self.path_finder: PathFinder = path_finder
         self.lift_duration: float = lift_duration
         self.service_duration: float = service_duration
+        self.deadlock_timeout: float = deadlock_timeout
         self.simulation_time: float = 0.0
         self.event_store: EventStore = EventStore()
         self.event_scheduler: EventScheduler = EventScheduler()
@@ -68,16 +71,38 @@ class SimulationEngine:
         self._active_robot_assignments: dict[str, Task] = {}
         self._assigned_shelves: set[str] = set()
         self._task_paths: dict[str, tuple[Position, ...]] = {}
-        self._pending_move_distance: dict[str, int] = {}
+        self._task_path_index: dict[str, int] = {}
+        self._movement_destinations: dict[str, Position] = {}
+        self._blocked_since: dict[str, float] = {}
+        self._reroute_counts: dict[str, int] = {}
         self._cell_occupancy: dict[Position, str] = {}
         self._station_serving: dict[str, Task | None] = {}
+        self._station_reserved: dict[str, Task | None] = {}
         self._station_service_end: dict[str, float | None] = {}
         self._station_waiting: dict[str, deque[Task]] = {}
+        self.movement_events: list[MovementEvent] = []
+        self.initial_robot_positions: dict[str, Position] = {
+            robot.robot_id: robot.position for robot in warehouse.robots
+        }
+        self._robots_by_id: dict[str, Robot] = {
+            robot.robot_id: robot for robot in warehouse.robots
+        }
+        self._stations_by_id: dict[str, Station] = {
+            station.station_id: station for station in warehouse.stations
+        }
+        self._stations_by_position: dict[Position, Station] = {
+            station.position: station for station in warehouse.stations
+        }
+        self._shelves_by_id: dict[str, Shelf] = {}
+        for shelf in warehouse.shelves:
+            resolved_shelf_id = shelf.shelf_id or f"shelf-{shelf.row}-{shelf.column}"
+            self._shelves_by_id[resolved_shelf_id] = shelf
 
         for station in warehouse.stations:
             if station.station_type is not StationType.PICKING:
                 continue
             self._station_serving[station.station_id] = None
+            self._station_reserved[station.station_id] = None
             self._station_service_end[station.station_id] = None
             self._station_waiting[station.station_id] = deque()
             self.statistics.register_station(station.station_id)
@@ -257,30 +282,26 @@ class SimulationEngine:
     def _get_robot_by_id(self, robot_id: str) -> Robot:
         """Return the warehouse robot with the given identifier."""
 
-        for robot in self.warehouse.robots:
-            if robot.robot_id == robot_id:
-                return robot
-
-        raise ValueError(f"robot not found: {robot_id}")
+        try:
+            return self._robots_by_id[robot_id]
+        except KeyError as error:
+            raise ValueError(f"robot not found: {robot_id}") from error
 
     def _get_shelf_by_id(self, shelf_id: str) -> Shelf:
         """Return the warehouse shelf with the given identifier."""
 
-        for shelf in self.warehouse.shelves:
-            resolved_shelf_id = shelf.shelf_id or f"shelf-{shelf.row}-{shelf.column}"
-            if resolved_shelf_id == shelf_id:
-                return shelf
-
-        raise ValueError(f"shelf not found: {shelf_id}")
+        try:
+            return self._shelves_by_id[shelf_id]
+        except KeyError as error:
+            raise ValueError(f"shelf not found: {shelf_id}") from error
 
     def _get_station_by_id(self, station_id: str) -> Station:
         """Return the warehouse station with the given identifier."""
 
-        for station in self.warehouse.stations:
-            if station.station_id == station_id:
-                return station
-
-        raise ValueError(f"station not found: {station_id}")
+        try:
+            return self._stations_by_id[station_id]
+        except KeyError as error:
+            raise ValueError(f"station not found: {station_id}") from error
 
     def _reserve_robot(self, task: Task) -> None:
         """Reserve the task's robot for future execution."""
@@ -341,14 +362,6 @@ class SimulationEngine:
 
         return shelf_id in self._assigned_shelves
 
-    def _advance_time(self, seconds: float) -> None:
-        """Advance the global simulation clock by a non-negative duration."""
-
-        if seconds < 0:
-            raise ValueError("seconds must be greater than or equal to 0")
-
-        self.simulation_time += seconds
-
     def _move_robot_to(self, robot: Robot, position: Position) -> None:
         """Place a robot on a cell and update cell occupancy."""
 
@@ -361,6 +374,360 @@ class SimulationEngine:
 
         if self._cell_occupancy.get(position) == robot_id:
             del self._cell_occupancy[position]
+
+    def _cell_is_available(self, position: Position, task_id: str) -> bool:
+        """Return whether a robot on ``task_id`` may enter a cell now."""
+
+        return position not in self._cell_occupancy
+
+    def _is_moving(self, task_id: str) -> bool:
+        """Return whether the task currently has an active movement plan."""
+
+        return task_id in self._task_paths
+
+    def _begin_movement(
+        self,
+        task: Task,
+        robot: Robot,
+        destination: Position,
+        via_cell: Position | None = None,
+    ) -> bool:
+        """Plan a route and start moving one cell per simulated second.
+
+        ``via_cell`` adds an intermediate waypoint, used to make robots leave a
+        station through its designed exit cell. Returns ``False`` when no route
+        exists. Station cells other than the destination are treated as
+        temporary obstacles so robots do not cut through a service point.
+        """
+
+        station_cells = {
+            station.position for station in self.warehouse.stations
+        }
+        blocked_cells = frozenset(station_cells - {destination})
+
+        if via_cell is not None and via_cell != robot.position:
+            to_via = self.path_finder.find_path(
+                robot.position,
+                via_cell,
+                blocked_cells=frozenset(station_cells),
+            )
+            if not to_via.found:
+                return False
+            from_via = self.path_finder.find_path(
+                via_cell,
+                destination,
+                blocked_cells=blocked_cells,
+            )
+            if not from_via.found:
+                return False
+            path = to_via.path + from_via.path[1:]
+        else:
+            path_result = self.path_finder.find_path(
+                robot.position,
+                destination,
+                blocked_cells=blocked_cells,
+            )
+            if not path_result.found:
+                return False
+            path = path_result.path
+
+        self.event_scheduler.cancel(task.task_id)
+        task_id = task.task_id
+        self._task_paths[task_id] = path
+        self._task_path_index[task_id] = 0
+        self._movement_destinations[task_id] = destination
+        self._blocked_since.pop(task_id, None)
+        robot.set_status(RobotStatus.MOVING)
+
+        if len(path) <= 1:
+            shelf = self._get_shelf_by_id(task.shelf_id)
+            station = (
+                self._get_station_by_id(task.station_id)
+                if task.station_id is not None
+                else None
+            )
+            self._finish_movement(task, robot, shelf, station)
+            return True
+
+        self._schedule_task(task, 1.0)
+        return True
+
+    def _continue_movement(
+        self,
+        task: Task,
+        robot: Robot,
+        shelf: Shelf,
+        station: Station | None,
+    ) -> None:
+        """Advance a moving robot by one cell, or wait for the next cell."""
+
+        path = self._task_paths.get(task.task_id)
+        if path is None:
+            self._finish_movement(task, robot, shelf, station)
+            return
+
+        index = self._task_path_index.get(task.task_id, 0)
+        if index + 1 >= len(path):
+            self._finish_movement(task, robot, shelf, station)
+            return
+
+        next_cell = path[index + 1]
+        if not self._cell_is_available(next_cell, task.task_id):
+            next_station = self._stations_by_position.get(next_cell)
+            if (
+                next_station is not None
+                and task.phase is TaskPhase.MOVING_TO_STATION
+            ):
+                self._queue_on_approach(task, robot, shelf, next_station)
+                return
+            self._wait_for_cell(task, robot, next_cell)
+            return
+
+        previous = robot.position
+        self._release_cell(previous, robot.robot_id)
+        robot.update_position(next_cell[0], next_cell[1])
+        self._cell_occupancy[next_cell] = robot.robot_id
+        self._task_path_index[task.task_id] = index + 1
+        self.statistics.record_distance(robot.robot_id, 1.0)
+        self.movement_events.append(
+            MovementEvent(
+                robot_id=robot.robot_id,
+                from_position=previous,
+                to_position=next_cell,
+                simulation_time=self.simulation_time,
+                task_id=task.task_id,
+                carried_shelf_id=(
+                    task.shelf_id if task.shelf_is_carried else None
+                ),
+            )
+        )
+        self._blocked_since.pop(task.task_id, None)
+
+        departed_station = self._stations_by_position.get(previous)
+        if departed_station is not None:
+            self._advance_station_queue(departed_station)
+
+        if index + 1 >= len(path) - 1:
+            self._finish_movement(task, robot, shelf, station)
+            return
+
+        self._schedule_task(task, 1.0)
+
+    def _queue_on_approach(
+        self,
+        task: Task,
+        robot: Robot,
+        shelf: Shelf,
+        station: Station,
+    ) -> None:
+        """Stop at a busy station and join its queue instead of waiting.
+
+        The station cell is claimed on arrival, so a robot may find a station
+        that was free when it started travelling now occupied. In that case it
+        queues in the adjacent cell it already occupies. If that cell is the
+        station exit, the robot first moves to a real queue cell so departures
+        are not blocked.
+        """
+
+        task_id = task.task_id
+        self._task_paths.pop(task_id, None)
+        self._task_path_index.pop(task_id, None)
+        self._movement_destinations.pop(task_id, None)
+        self._blocked_since.pop(task_id, None)
+
+        if robot.position == self._station_exit_cell(station):
+            cell = self._assign_queue_cell(station)
+            if cell is not None:
+                if self._begin_movement(task, robot, cell):
+                    return
+
+        self._handle_station_arrival(task, robot, shelf, station)
+
+    def _finish_movement(
+        self,
+        task: Task,
+        robot: Robot,
+        shelf: Shelf,
+        station: Station | None,
+    ) -> None:
+        """Complete a movement leg and run the matching phase transition."""
+
+        task_id = task.task_id
+        self._task_paths.pop(task_id, None)
+        self._task_path_index.pop(task_id, None)
+        self._reroute_counts.pop(task_id, None)
+        self._blocked_since.pop(task_id, None)
+        self._movement_destinations.pop(task_id, None)
+
+        if task.phase is TaskPhase.MOVING_TO_SHELF:
+            robot.set_status(RobotStatus.IDLE)
+            self._record_event("shelf_reached")
+            self._transition_task(task)
+            self._schedule_task(task, self.lift_duration)
+            return
+
+        if task.phase is TaskPhase.MOVING_TO_STATION:
+            robot.set_status(RobotStatus.IDLE)
+            if station is None:
+                raise ValueError("station is required to finish station movement")
+            self._handle_station_arrival(task, robot, shelf, station)
+            return
+
+        if task.phase is TaskPhase.AT_PICKING_STATION:
+            if station is None:
+                raise ValueError("station is required to enter a station")
+            robot.set_status(RobotStatus.WAITING)
+            if self._station_reserved.get(station.station_id) is task:
+                self._station_reserved[station.station_id] = None
+            self._start_service(task, robot, shelf, station)
+            return
+
+        if task.phase is TaskPhase.RETURNING_SHELF:
+            robot.set_status(RobotStatus.IDLE)
+            if task.original_shelf_position is None:
+                raise ValueError("task must have an original shelf position")
+            shelf.row, shelf.column = task.original_shelf_position
+            self.path_finder.set_shelf_carried(shelf, False)
+            self._transition_task(task)
+            self._schedule_task(task, self.lift_duration)
+            return
+
+        raise ValueError(f"movement ended in unsupported phase: {task.phase}")
+
+    def _wait_for_cell(
+        self,
+        task: Task,
+        robot: Robot,
+        blocked_cell: Position,
+    ) -> None:
+        """Wait one second for a cell, rerouting after the deadlock timeout."""
+
+        blocked_since = self._blocked_since.setdefault(
+            task.task_id,
+            self.simulation_time,
+        )
+        if self.simulation_time - blocked_since >= self.deadlock_timeout:
+            rescheduled = self._resolve_deadlock(task, robot, blocked_cell)
+            self._blocked_since[task.task_id] = self.simulation_time
+            if not rescheduled:
+                self._schedule_task(task, 1.0)
+            return
+
+        self._schedule_task(task, 1.0)
+
+    def _resolve_deadlock(
+        self,
+        task: Task,
+        robot: Robot,
+        blocked_cell: Position,
+    ) -> bool:
+        """Reroute the lower-priority robot, or raise a clear deadlock error.
+
+        Returns ``True`` when the blocked robot already has its next event
+        scheduled (because it was the robot that rerouted), and ``False`` when
+        the caller must reschedule it after another robot moved out of the way.
+
+        The lower-priority robot is the one with the higher ``robot_id``.
+        """
+
+        blocker_id = self._cell_occupancy.get(blocked_cell)
+        blocker_robot = (
+            self._robots_by_id.get(blocker_id) if blocker_id is not None else None
+        )
+        blocker_task = (
+            self._active_robot_assignments.get(blocker_id)
+            if blocker_id is not None
+            else None
+        )
+
+        if blocker_robot is None or blocker_id is None:
+            if self._try_reroute(task, robot, frozenset({blocked_cell})):
+                return True
+            raise RuntimeError(
+                f"deadlock at {blocked_cell}: {robot.robot_id} is blocked "
+                f"by an immovable obstacle"
+            )
+
+        if blocker_id > robot.robot_id:
+            yielding_task, yielding_robot = blocker_task, blocker_robot
+            avoid = frozenset({robot.position})
+        else:
+            yielding_task, yielding_robot = task, robot
+            avoid = frozenset({blocked_cell})
+
+        if (
+            yielding_task is not None
+            and yielding_task.task_id in self._task_paths
+        ):
+            if self._try_reroute(yielding_task, yielding_robot, avoid):
+                return yielding_task is task
+
+        if (
+            yielding_task is not task
+            and self._try_reroute(task, robot, frozenset({blocked_cell}))
+        ):
+            return True
+
+        raise RuntimeError(
+            f"deadlock at {blocked_cell} between {robot.robot_id} "
+            f"and {blocker_id}"
+        )
+
+    def _try_reroute(
+        self,
+        task: Task,
+        robot: Robot,
+        blocked_cells: frozenset[Position],
+    ) -> bool:
+        """Replan a moving robot around temporary obstacles."""
+
+        destination = self._movement_destinations.get(task.task_id)
+        if destination is None:
+            return False
+
+        reroute_count = self._reroute_counts.get(task.task_id, 0) + 1
+        if reroute_count > 25:
+            return False
+
+        station_cells = {
+            station.position for station in self.warehouse.stations
+        }
+        all_blocked = frozenset(
+            set(blocked_cells) | (station_cells - {destination})
+        )
+        path_result = self.path_finder.find_path(
+            robot.position,
+            destination,
+            blocked_cells=all_blocked,
+        )
+        if not path_result.found:
+            return False
+
+        self.event_scheduler.cancel(task.task_id)
+        self._reroute_counts[task.task_id] = reroute_count
+        self._task_paths[task.task_id] = path_result.path
+        self._task_path_index[task.task_id] = 0
+        self._blocked_since.pop(task.task_id, None)
+
+        if len(path_result.path) <= 1:
+            shelf = self._get_shelf_by_id(task.shelf_id)
+            station = (
+                self._get_station_by_id(task.station_id)
+                if task.station_id is not None
+                else None
+            )
+            self._finish_movement(task, robot, shelf, station)
+            return True
+
+        self._schedule_task(task, 1.0)
+        return True
+
+    def _release_task_reservations(self, task: Task) -> None:
+        """Drop station reservations held by a finished task."""
+
+        for station_id, reserved_task in self._station_reserved.items():
+            if reserved_task is task:
+                self._station_reserved[station_id] = None
 
     def _picking_stations(self) -> list[Station]:
         """Return the picking stations in warehouse order."""
@@ -386,19 +753,28 @@ class SimulationEngine:
         return len(self._station_waiting.get(station_id, ()))
 
     def _station_is_free(self, station_id: str) -> bool:
-        """Return whether a station is serving nobody and has no queue."""
+        """Return whether a station has no service, reservation, or queue."""
 
         return (
             self._station_serving.get(station_id) is None
+            and self._station_reserved.get(station_id) is None
             and not self._station_waiting.get(station_id)
         )
 
     def _station_estimate(self, station_id: str, travel: int) -> float:
         """Estimate the total time to reach, wait for, and use a station."""
 
+        reservation_wait = 0.0
+        if (
+            self._station_serving.get(station_id) is None
+            and self._station_reserved.get(station_id) is not None
+        ):
+            reservation_wait = self.service_duration
+
         return (
             travel
             + self._remaining_service_time(station_id)
+            + reservation_wait
             + self._queue_length(station_id) * self.service_duration
             + self.service_duration
         )
@@ -487,12 +863,30 @@ class SimulationEngine:
         return tuple(ordered)
 
     def _assign_queue_cell(self, station: Station) -> Position | None:
-        """Return the first free queue cell for a station, if one exists."""
+        """Return the first physically free queue cell for a station."""
 
+        station_cells = {item.position for item in self.warehouse.stations}
         for cell in self._station_queue_cells(station):
-            if cell not in self._cell_occupancy:
-                return cell
+            if cell in station_cells:
+                continue
+            if cell in self._cell_occupancy:
+                continue
+            return cell
         return None
+
+    def _plan_station_destination(
+        self,
+        task: Task,
+        station: Station,
+    ) -> Position | None:
+        """Return the cell to travel to after picking a shelf.
+
+        Robots always head for the station itself. The station cell and the
+        queue cells around it are claimed only on physical arrival, so a
+        distant robot never reserves a cell that an earlier arrival needs.
+        """
+
+        return station.position
 
     def _nearest_free_station(
         self,
@@ -559,6 +953,8 @@ class SimulationEngine:
 
         station_id = station.station_id
         self.event_scheduler.cancel(task.task_id)
+        if self._station_reserved.get(station_id) is task:
+            self._station_reserved[station_id] = None
         self._station_serving[station_id] = task
         self._station_service_end[station_id] = (
             self.simulation_time + self.service_duration
@@ -580,23 +976,26 @@ class SimulationEngine:
         shelf: Shelf,
         station: Station,
     ) -> None:
-        """Start service or join the station queue after arriving."""
+        """Start service, enter the station, or join the queue after arriving."""
 
         self._record_event("station_reached")
         station_id = station.station_id
         task.phase = TaskPhase.AT_PICKING_STATION
-        if self._station_is_free(station_id):
+
+        if robot.position == station.position:
+            if self._station_reserved.get(station_id) is task:
+                self._station_reserved[station_id] = None
             self._start_service(task, robot, shelf, station)
             return
 
-        cell = robot.position
-        if cell == station.position:
-            cell = self._assign_queue_cell(station)
-            if cell is None:
+        if self._station_is_free(station_id):
+            self._station_reserved[station_id] = task
+            if not self._begin_movement(task, robot, station.position):
+                self._station_reserved[station_id] = None
                 raise RuntimeError(
-                    f"no queue cell available at station {station_id}"
+                    f"no path from queue to station {station_id}"
                 )
-            self._move_robot_to(robot, cell)
+            return
 
         shelf.row, shelf.column = robot.position
         robot.set_status(RobotStatus.WAITING)
@@ -616,6 +1015,9 @@ class SimulationEngine:
         """Re-evaluate whether waiting at the current station is still best."""
 
         station_id = station.station_id
+        if self._is_moving(task.task_id):
+            return
+
         waiting = self._station_waiting.get(station_id)
         if waiting is None or task not in waiting:
             return
@@ -634,7 +1036,7 @@ class SimulationEngine:
         if target is not None and travel is not None:
             move_cost = travel + self.service_duration
             if move_cost < stay_cost:
-                self._switch_station(task, robot, target, travel)
+                self._switch_station(task, robot, target)
                 return
 
         self._schedule_task(task, self.service_duration)
@@ -644,28 +1046,35 @@ class SimulationEngine:
         task: Task,
         robot: Robot,
         target: Station,
-        travel: int,
     ) -> None:
-        """Leave the current queue and travel to a better free station."""
+        """Leave the current queue and move to a better free station."""
 
         current_id = task.station_id
         if current_id is None:
             raise ValueError("queued task must have a station_id")
 
         self._station_waiting[current_id].remove(task)
-        self._release_cell(robot.position, robot.robot_id)
         self._record_queue_wait_segment(task, current_id)
         task.station_id = target.station_id
         task.phase = TaskPhase.MOVING_TO_STATION
-        robot.set_status(RobotStatus.MOVING)
-        self._pending_move_distance[task.task_id] = travel
         self._record_event("station_switched")
-        self._schedule_task(task, max(1, travel))
+        if not self._begin_movement(task, robot, target.position):
+            raise RuntimeError(
+                f"no path from queue to station {target.station_id}"
+            )
 
     def _advance_station_queue(self, station: Station) -> None:
-        """Start serving the next waiting robot, if there is one."""
+        """Move the next waiting robot into the now-free station cell."""
 
-        waiting = self._station_waiting.get(station.station_id)
+        station_id = station.station_id
+        if self._station_serving.get(station_id) is not None:
+            return
+        if self._station_reserved.get(station_id) is not None:
+            return
+        if station.position in self._cell_occupancy:
+            return
+
+        waiting = self._station_waiting.get(station_id)
         if not waiting:
             return
 
@@ -673,8 +1082,13 @@ class SimulationEngine:
         if next_task.robot_id is None:
             raise ValueError("queued task must have a robot_id")
         next_robot = self._get_robot_by_id(next_task.robot_id)
-        next_shelf = self._get_shelf_by_id(next_task.shelf_id)
-        self._start_service(next_task, next_robot, next_shelf, station)
+        self._station_reserved[station_id] = next_task
+        next_task.phase = TaskPhase.AT_PICKING_STATION
+        if not self._begin_movement(next_task, next_robot, station.position):
+            self._station_reserved[station_id] = None
+            raise RuntimeError(
+                f"no path from queue to station {station_id}"
+            )
 
     def _transition_task(self, task: Task) -> None:
         """Advance a task through its next valid lifecycle phase."""
@@ -684,25 +1098,16 @@ class SimulationEngine:
             raise ValueError(f"task has no next phase from {task.phase}")
         task.phase = next_phase
 
-    def _advance_task_phase_duration(self, phase: TaskPhase) -> None:
-        """Advance simulation time using the configured phase duration."""
-
-        self._advance_time(
-            self.phase_duration_service.duration_for_phase(
-                phase,
-                lift_duration=self.lift_duration,
-                service_duration=self.service_duration,
-            )
-        )
-
     def _schedule_task(self, task: Task, delay: float = 0.0) -> None:
         """Schedule the next lifecycle event for a task."""
 
+        task.event_generation += 1
         self.event_scheduler.schedule(
             ScheduledTask(
                 task=task,
                 next_event_time=self.simulation_time + delay,
                 expected_phase=task.phase,
+                generation=task.event_generation,
             )
         )
 
@@ -738,6 +1143,8 @@ class SimulationEngine:
                 self.simulation_time
             ):
                 event_task = scheduled_task.task
+                if scheduled_task.generation != event_task.event_generation:
+                    continue
                 if (
                     scheduled_task.expected_phase is not None
                     and event_task.phase is not scheduled_task.expected_phase
@@ -766,89 +1173,44 @@ class SimulationEngine:
             return
 
         if task.phase is TaskPhase.ROBOT_ASSIGNED:
-            to_shelf = self.path_finder.find_path(robot.position, shelf.position)
-            if not to_shelf.found:
+            self._transition_task(task)
+            if not self._begin_movement(task, robot, shelf.position):
                 self._fail_task(task, "no path from robot to shelf")
                 return
-
-            self._task_paths[task.task_id] = to_shelf.path
-            self._transition_task(task)
-            robot.set_status(RobotStatus.MOVING)
-            self._schedule_task(
-                task,
-                self.phase_duration_service.duration_for_phase(
-                    TaskPhase.MOVING_TO_SHELF,
-                    movement_distance=len(to_shelf.path) - 1,
-                    lift_duration=self.lift_duration,
-                    service_duration=self.service_duration,
-                ),
-            )
             return
 
         if task.phase is TaskPhase.MOVING_TO_SHELF:
-            path = self._task_paths.pop(task.task_id, ())
-            if path:
-                self._move_robot_to(robot, path[-1])
-            self.statistics.record_distance(robot.robot_id, max(0, len(path) - 1))
-            robot.set_status(RobotStatus.IDLE)
-            self._record_event("shelf_reached")
-            self._transition_task(task)
-            self._schedule_task(
-                task,
-                self.phase_duration_service.duration_for_phase(
-                    TaskPhase.SHELF_PICKED,
-                    lift_duration=self.lift_duration,
-                    service_duration=self.service_duration,
-                ),
-            )
+            self._continue_movement(task, robot, shelf, station)
             return
 
         if task.phase is TaskPhase.SHELF_PICKED:
             task.shelf_is_carried = True
             self.path_finder.set_shelf_carried(shelf, True)
             self._record_event("shelf_picked")
-            to_station = self.path_finder.find_path(robot.position, station.position)
-            if not to_station.found:
-                self._fail_task(task, "no path from robot to station")
+            destination = self._plan_station_destination(task, station)
+            if destination is None:
+                self._fail_task(
+                    task,
+                    f"no queue cell available at station {station.station_id}",
+                )
                 return
 
-            self._task_paths[task.task_id] = to_station.path
             self._transition_task(task)
-            robot.set_status(RobotStatus.MOVING)
-            self._schedule_task(
-                task,
-                self.phase_duration_service.duration_for_phase(
-                    TaskPhase.MOVING_TO_STATION,
-                    movement_distance=len(to_station.path) - 1,
-                    lift_duration=self.lift_duration,
-                    service_duration=self.service_duration,
-                ),
-            )
+            if not self._begin_movement(task, robot, destination):
+                self._release_task_reservations(task)
+                self._fail_task(task, "no path from robot to station")
+                return
             return
 
         if task.phase is TaskPhase.MOVING_TO_STATION:
-            path = self._task_paths.pop(task.task_id, None)
-            if path is not None:
-                distance = max(0, len(path) - 1)
-            else:
-                distance = self._pending_move_distance.pop(task.task_id, 0)
-
-            if self._station_is_free(station.station_id):
-                arrival = station.position
-            else:
-                arrival = self._assign_queue_cell(station)
-                if arrival is None:
-                    raise RuntimeError(
-                        f"no queue cell available at station {station.station_id}"
-                    )
-
-            self._move_robot_to(robot, arrival)
-            self.statistics.record_distance(robot.robot_id, distance)
-            self._handle_station_arrival(task, robot, shelf, station)
+            self._continue_movement(task, robot, shelf, station)
             return
 
         if task.phase is TaskPhase.AT_PICKING_STATION:
-            self._queue_check(task, robot, shelf, station)
+            if self._is_moving(task.task_id):
+                self._continue_movement(task, robot, shelf, station)
+            else:
+                self._queue_check(task, robot, shelf, station)
             return
 
         if task.phase is TaskPhase.SERVICING:
@@ -859,47 +1221,20 @@ class SimulationEngine:
             station_id = station.station_id
             self._station_serving[station_id] = None
             self._station_service_end[station_id] = None
-            self._release_cell(station.position, robot.robot_id)
-            self._advance_station_queue(station)
-            to_original_position = self.path_finder.find_path(
-                station.position,
+            self._transition_task(task)
+            if not self._begin_movement(
+                task,
+                robot,
                 task.original_shelf_position,
-            )
-            if not to_original_position.found:
+                via_cell=self._station_exit_cell(station),
+            ):
+                self._release_task_reservations(task)
                 self._fail_task(task, "no path from station to original shelf position")
                 return
-
-            self._task_paths[task.task_id] = to_original_position.path
-            self._transition_task(task)
-            robot.set_status(RobotStatus.MOVING)
-            self._schedule_task(
-                task,
-                self.phase_duration_service.duration_for_phase(
-                    TaskPhase.RETURNING_SHELF,
-                    movement_distance=len(to_original_position.path) - 1,
-                    lift_duration=self.lift_duration,
-                    service_duration=self.service_duration,
-                ),
-            )
             return
 
         if task.phase is TaskPhase.RETURNING_SHELF:
-            path = self._task_paths.pop(task.task_id, ())
-            if path:
-                self._move_robot_to(robot, path[-1])
-            self.statistics.record_distance(robot.robot_id, max(0, len(path) - 1))
-            robot.set_status(RobotStatus.IDLE)
-            shelf.row, shelf.column = task.original_shelf_position
-            self.path_finder.set_shelf_carried(shelf, False)
-            self._transition_task(task)
-            self._schedule_task(
-                task,
-                self.phase_duration_service.duration_for_phase(
-                    TaskPhase.SHELF_PICKED,
-                    lift_duration=self.lift_duration,
-                    service_duration=self.service_duration,
-                ),
-            )
+            self._continue_movement(task, robot, shelf, station)
             return
 
         if task.phase is TaskPhase.SHELF_RETURNED:
@@ -916,6 +1251,15 @@ class SimulationEngine:
     def _fail_task(self, task: Task, reason: str) -> None:
         """Mark a scheduled task as failed and record its failure event."""
 
+        self.event_scheduler.cancel(task.task_id)
+        self._release_task_reservations(task)
+        self._task_paths.pop(task.task_id, None)
+        self._task_path_index.pop(task.task_id, None)
+        self._movement_destinations.pop(task.task_id, None)
+        self._blocked_since.pop(task.task_id, None)
+        for waiting in self._station_waiting.values():
+            if task in waiting:
+                waiting.remove(task)
         task.phase = TaskPhase.FAILED
         task.failed_at = self.simulation_time
         task.failure_reason = reason
@@ -1003,6 +1347,8 @@ class SimulationEngine:
                 task = scheduled_task.task
                 if not self._is_task_active(task.task_id):
                     continue
+                if scheduled_task.generation != task.event_generation:
+                    continue
                 if (
                     scheduled_task.expected_phase is not None
                     and task.phase is not scheduled_task.expected_phase
@@ -1013,12 +1359,14 @@ class SimulationEngine:
 
                 if task.phase is TaskPhase.COMPLETED:
                     self._remove_active_task(task.task_id)
+                    self._release_task_reservations(task)
                     if task.robot_id is not None:
                         self._release_robot(task.robot_id)
                     self._release_shelf(task.shelf_id)
                     completed_tasks.append(task)
                 elif task.phase is TaskPhase.FAILED:
                     self._remove_active_task(task.task_id)
+                    self._release_task_reservations(task)
                     if task.robot_id is not None:
                         self._release_robot(task.robot_id)
                     self._release_shelf(task.shelf_id)

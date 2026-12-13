@@ -86,12 +86,18 @@ class PathFinder:
             self._carried_shelf_objects.discard(shelf_key)
         self.invalidate()
 
-    def find_path(self, start: Position, goal: Position) -> PathResult:
+    def find_path(
+        self,
+        start: Position,
+        goal: Position,
+        blocked_cells: frozenset[Position] = frozenset(),
+    ) -> PathResult:
         """Find the shortest walkable path from ``start`` to ``goal``.
 
         The returned path includes both the start and goal positions. If the
         goal cannot be reached, the result contains an empty path and a
-        distance of ``None``.
+        distance of ``None``. ``blocked_cells`` adds temporary obstacles,
+        which is used to reroute around a robot that blocks a corridor.
         """
 
         self._validate_position(start, "start")
@@ -99,12 +105,13 @@ class PathFinder:
 
         cache_key = (start, goal)
         cached_result = self._path_cache.get(cache_key)
-        if cached_result is not None:
+        if not blocked_cells and cached_result is not None:
             return cached_result
 
         if start == goal:
             result = PathResult(found=True, path=(start,), distance=0)
-            self._path_cache[cache_key] = result
+            if not blocked_cells:
+                self._path_cache[cache_key] = result
             return result
 
         queue: deque[Position] = deque([start])
@@ -115,7 +122,7 @@ class PathFinder:
             current = queue.popleft()
 
             for neighbor in self.get_neighbors(current, goal):
-                if neighbor in visited:
+                if neighbor in visited or neighbor in blocked_cells:
                     continue
 
                 visited.add(neighbor)
@@ -128,12 +135,14 @@ class PathFinder:
                         path=path,
                         distance=len(path) - 1,
                     )
-                    self._path_cache[cache_key] = result
+                    if not blocked_cells:
+                        self._path_cache[cache_key] = result
                     return result
                 queue.append(neighbor)
 
         result = PathResult(found=False, path=(), distance=None)
-        self._path_cache[cache_key] = result
+        if not blocked_cells:
+            self._path_cache[cache_key] = result
         return result
 
     def find_distances(

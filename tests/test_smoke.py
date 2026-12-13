@@ -48,9 +48,9 @@ class NineByNineSmokeTest(unittest.TestCase):
         tasks = engine.run([Order(order_id="ORDER-SMOKE", lines=order_lines)])
 
         self.assertEqual(len(tasks), 16)
-        self.assertEqual(engine.simulation_time, 148.0)
-        self.assertEqual(engine.statistics.total_distance(), 200.0)
-        self.assertEqual(engine.statistics.total_queue_wait(), 8.0)
+        self.assertEqual(engine.simulation_time, 146.0)
+        self.assertEqual(engine.statistics.total_distance(), 176.0)
+        self.assertEqual(engine.statistics.total_queue_wait(), 0.0)
         self.assertTrue(
             all(task.phase.value == "completed" for task in tasks)
         )

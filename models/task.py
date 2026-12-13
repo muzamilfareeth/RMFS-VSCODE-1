@@ -70,3 +70,4 @@ class Task:
     failed_at: float | None = None
     queue_wait_started_at: float | None = None
     queue_wait_time: float = 0.0
+    event_generation: int = 0

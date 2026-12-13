@@ -20,6 +20,7 @@ class ScheduledTask:
     task: Task
     next_event_time: float
     expected_phase: TaskPhase | None = None
+    generation: int = 0
 
     def __post_init__(self) -> None:
         """Validate the scheduled event time."""

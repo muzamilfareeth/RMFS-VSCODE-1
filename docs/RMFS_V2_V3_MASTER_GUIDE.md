@@ -50,6 +50,7 @@ services/
 simulation/
 - event_scheduler.py
 - scheduled_task.py
+- motion.py
 - phase_duration.py
 - task_transition.py
 - reporting.py
@@ -208,6 +209,34 @@ Continue until workload empty
 All robots operate independently.
 
 All robots operate simultaneously.
+
+==========================================================
+V2.1 SIMULATION FIDELITY
+==========================================================
+
+Robots move one grid cell per simulated second. Every
+successful step is recorded as a MovementEvent (robot, from,
+to, time, task, carried shelf) so a run can be replayed
+instead of only showing the final state.
+
+Cells are occupied exclusively. A robot may enter only a
+free cell; when the next cell is busy it waits one second
+and retries. A carried shelf frees its original cell when it
+is picked up and blocks that cell again after it is returned.
+
+Stations are claimed on arrival, not reserved from a
+distance. A robot that finds its station busy queues on an
+adjacent cell and records queue wait from the first moment
+it found the station busy until service starts. Waiting
+robots re-evaluate every 15 seconds and switch to a strictly
+faster free station when one exists.
+
+A head-on corridor deadlock is retried for 15 seconds. After
+that the lower-priority robot (the higher robot_id) reroutes
+around the other robot. If no route exists the simulation
+raises a clear deadlock error instead of teleporting.
+
+Service time is 15 seconds.
 
 ==========================================================
 V3 OBJECTIVE
