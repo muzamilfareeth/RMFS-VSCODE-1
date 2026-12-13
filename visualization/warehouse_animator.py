@@ -20,7 +20,8 @@ from models.warehouse import Warehouse
 from simulation.motion import MovementEvent, Position
 
 from .colors import ENTITY_COLORS
-from .warehouse_visualizer import WarehouseVisualizer
+from .interactive_replay import InteractiveReplay
+from .warehouse_visualizer import WarehouseVisualizer, figure_size
 
 
 @dataclass(slots=True)
@@ -49,6 +50,7 @@ class WarehouseAnimator:
 	end_time: float | None = None
 	interval_ms: int = 200
 	animation: FuncAnimation | None = field(default=None, init=False)
+	interactive: InteractiveReplay | None = field(default=None, init=False)
 
 	def effective_steps_per_frame(self) -> int:
 		"""Return the frame step, using a larger default for large layouts."""
@@ -73,11 +75,18 @@ class WarehouseAnimator:
 			raise ValueError("end_time must be greater than or equal to start_time")
 		return start, end
 
-	def frame_times(self) -> tuple[float, ...]:
-		"""Return the simulation time shown on each animation frame."""
+	def frame_times(self, step: int | None = None) -> tuple[float, ...]:
+		"""Return the simulation time shown on each animation frame.
+
+		Args:
+			step: Optional override for the simulation seconds per frame. The
+				interactive replay passes ``1`` so every robot step is visible.
+		"""
 
 		start, end = self.time_window()
-		step = self.effective_steps_per_frame()
+		if step is None:
+			step = self.effective_steps_per_frame()
+		step = max(1, int(step))
 		count = max(1, math.ceil((end - start) / step))
 		times = [
 			start + index * step
@@ -103,8 +112,15 @@ class WarehouseAnimator:
 			positions[event.robot_id] = event.to_position
 		return positions
 
-	def frame_positions(self) -> tuple[dict[str, Position], ...]:
-		"""Return the robot positions for every animation frame."""
+	def frame_positions(
+		self,
+		step: int | None = None,
+	) -> tuple[dict[str, Position], ...]:
+		"""Return the robot positions for every animation frame.
+
+		Args:
+			step: Optional override for the simulation seconds per frame.
+		"""
 
 		positions: dict[str, Position] = dict(self.initial_robot_positions)
 		frames: list[dict[str, Position]] = []
@@ -114,7 +130,7 @@ class WarehouseAnimator:
 			key=lambda item: item.simulation_time,
 		)
 
-		for simulation_time in self.frame_times():
+		for simulation_time in self.frame_times(step):
 			while (
 				event_index < len(events)
 				and events[event_index].simulation_time <= simulation_time
@@ -129,9 +145,7 @@ class WarehouseAnimator:
 	def render(self) -> tuple[Figure, Axes, FuncAnimation]:
 		"""Build the replay figure and animation without displaying it."""
 
-		figure, axes = plt.subplots(
-			figsize=(max(8, self.warehouse.columns), max(8, self.warehouse.rows))
-		)
+		figure, axes = plt.subplots(figsize=figure_size(self.warehouse))
 		WarehouseVisualizer(self.warehouse, self.title).draw_layout(axes)
 
 		frames = self.frame_positions()
@@ -200,3 +214,23 @@ class WarehouseAnimator:
 		figure, axes, animation = self.render()
 		plt.show()
 		return figure, axes, animation
+
+	def show_interactive(self) -> InteractiveReplay:
+		"""Display the replay with pause, step, seek and follow controls.
+
+		Frames are recorded at one simulation second each, so a single arrow
+		key press shows exactly one robot step.
+		"""
+
+		replay = InteractiveReplay(
+			warehouse=self.warehouse,
+			frames=self.frame_positions(step=1),
+			frame_times=self.frame_times(step=1),
+			movement_events=self.movement_events,
+			title=self.title,
+			interval_ms=self.interval_ms,
+		)
+		replay.build()
+		self.interactive = replay
+		plt.show()
+		return replay

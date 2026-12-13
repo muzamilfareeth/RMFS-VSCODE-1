@@ -59,6 +59,8 @@ simulation/
 visualization/
 - warehouse_visualizer.py
 - warehouse_animator.py
+- interactive_replay.py
+- replay_controller.py
 - colors.py
 
 ==========================================================
@@ -246,6 +248,19 @@ step per frame, an optional start/end time window, and a
 frame interval that controls playback speed. Small layouts
 default to one second per frame; large layouts default to
 twenty seconds per frame.
+
+The interactive replay records every simulation second, so
+one key press shows exactly one robot step. Space pauses or
+resumes. Left and right move one step, shift plus arrows
+move ten, ctrl plus arrows move sixty, and Home/End jump to
+the ends of the run. Keys 1 to 8 follow one robot, 0
+restores the full view, and +/- change playback speed. A
+slider seeks anywhere in the run, and the panel shows the
+step, playing state, speed, followed robot, and which
+robots moved at that step.
+
+Large layouts are drawn as one cell image instead of one
+patch per cell, so redrawing a 100x100 grid stays fast.
 
 ==========================================================
 V3 OBJECTIVE

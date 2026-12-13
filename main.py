@@ -51,6 +51,11 @@ report = SimulationReport(engine.statistics, engine.simulation_time)
 report.print_report()
 
 print("Replaying robot movement...", flush=True)
+print(
+	"Controls: space play/pause, left/right one step, shift+left/right 10 steps, "
+	"ctrl+left/right 60 steps, home/end jump, 1-8 follow a robot, 0 full view, +/- speed",
+	flush=True,
+)
 animator = WarehouseAnimator(
 	warehouse=warehouse,
 	movement_events=engine.movement_events,
@@ -58,4 +63,4 @@ animator = WarehouseAnimator(
 	title="RMFS Replay",
 )
 
-animator.show()
+animator.show_interactive()
