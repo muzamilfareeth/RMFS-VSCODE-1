@@ -58,6 +58,8 @@ simulation/
 
 visualization/
 - warehouse_visualizer.py
+- warehouse_animator.py
+- colors.py
 
 ==========================================================
 V1 BEHAVIOR
@@ -237,6 +239,13 @@ around the other robot. If no route exists the simulation
 raises a clear deadlock error instead of teleporting.
 
 Service time is 15 seconds.
+
+Replay animation is generated after the simulation from the
+recorded MovementEvents. It supports a simulation-seconds
+step per frame, an optional start/end time window, and a
+frame interval that controls playback speed. Small layouts
+default to one second per frame; large layouts default to
+twenty seconds per frame.
 
 ==========================================================
 V3 OBJECTIVE

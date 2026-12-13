@@ -38,13 +38,23 @@ class WarehouseVisualizer:
 		figure, axes = plt.subplots(
 			figsize=(max(8, self.warehouse.columns), max(8, self.warehouse.rows))
 		)
-		self._configure_axes(axes)
-		self._draw_grid(axes)
-		self._draw_entities(axes)
-		self._draw_legend(axes)
+		self.draw_layout(axes)
+		self._draw_robots(axes)
 		axes.set_title(self.title)
 		figure.tight_layout()
 		return figure, axes
+
+	def draw_layout(self, axes: Axes) -> None:
+		"""Draw the static warehouse layout without the robots.
+
+		Animation code uses this to render shelves, stations, the grid, and
+		the legend once, then overlays moving robots on top.
+		"""
+
+		self._configure_axes(axes)
+		self._draw_grid(axes)
+		self._draw_static_entities(axes)
+		self._draw_legend(axes)
 
 	def show(self) -> tuple[Figure, Axes]:
 		"""Render the warehouse and display the figure."""
@@ -84,6 +94,12 @@ class WarehouseVisualizer:
 	def _draw_entities(self, axes: Axes) -> None:
 		"""Draw shelves, stations, and robots on top of the grid."""
 
+		self._draw_static_entities(axes)
+		self._draw_robots(axes)
+
+	def _draw_static_entities(self, axes: Axes) -> None:
+		"""Draw shelves and stations on top of the grid."""
+
 		for shelf in self.warehouse.shelves:
 			color_key = "required_shelf" if shelf.is_required else "shelf"
 			axes.add_patch(
@@ -110,6 +126,9 @@ class WarehouseVisualizer:
 					hatch="//",
 				)
 			)
+
+	def _draw_robots(self, axes: Axes) -> None:
+		"""Draw the robots at their current warehouse positions."""
 
 		for robot in self.warehouse.robots:
 			axes.scatter(

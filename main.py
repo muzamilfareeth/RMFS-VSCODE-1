@@ -5,7 +5,7 @@ from services.excel_loader import ExcelLoader
 from services.path_finder import PathFinder
 from services.simulation_engine import SimulationEngine
 from simulation.reporting import SimulationReport
-from visualization.warehouse_visualizer import WarehouseVisualizer
+from visualization.warehouse_animator import WarehouseAnimator
 
 started_at = time.perf_counter()
 print("Loading warehouse layout...", flush=True)
@@ -50,7 +50,12 @@ print("Generating report...", flush=True)
 report = SimulationReport(engine.statistics, engine.simulation_time)
 report.print_report()
 
-print("Opening warehouse visualization...", flush=True)
-visualizer = WarehouseVisualizer(warehouse)
+print("Replaying robot movement...", flush=True)
+animator = WarehouseAnimator(
+	warehouse=warehouse,
+	movement_events=engine.movement_events,
+	initial_robot_positions=engine.initial_robot_positions,
+	title="RMFS Replay",
+)
 
-visualizer.show()
+animator.show()
