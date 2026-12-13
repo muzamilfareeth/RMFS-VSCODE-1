@@ -124,26 +124,30 @@ class SimulationEngine:
 
         selected_robot: Robot | None = None
         selected_distance: int | None = None
+        distances = self.path_finder.find_distances(
+            shelf.position,
+            {robot.position for robot in self.warehouse.robots},
+        )
 
         for robot in self.warehouse.robots:
             if robot.status is not RobotStatus.IDLE:
                 continue
 
-            path_result = self.path_finder.find_path(robot.position, shelf.position)
-            if not path_result.found or path_result.distance is None:
+            distance = distances.get(robot.position)
+            if distance is None:
                 continue
 
             if (
                 selected_robot is None
                 or selected_distance is None
-                or path_result.distance < selected_distance
+                or distance < selected_distance
                 or (
-                    path_result.distance == selected_distance
+                    distance == selected_distance
                     and robot.robot_id < selected_robot.robot_id
                 )
             ):
                 selected_robot = robot
-                selected_distance = path_result.distance
+                selected_distance = distance
 
         return selected_robot
 
@@ -157,26 +161,32 @@ class SimulationEngine:
 
         selected_station: Station | None = None
         selected_distance: int | None = None
+        picking_stations = [
+            station
+            for station in self.warehouse.stations
+            if station.station_type is StationType.PICKING
+        ]
+        distances = self.path_finder.find_distances(
+            start,
+            {station.position for station in picking_stations},
+        )
 
-        for station in self.warehouse.stations:
-            if station.station_type is not StationType.PICKING:
-                continue
-
-            path_result = self.path_finder.find_path(start, station.position)
-            if not path_result.found or path_result.distance is None:
+        for station in picking_stations:
+            distance = distances.get(station.position)
+            if distance is None:
                 continue
 
             if (
                 selected_station is None
                 or selected_distance is None
-                or path_result.distance < selected_distance
+                or distance < selected_distance
                 or (
-                    path_result.distance == selected_distance
+                    distance == selected_distance
                     and station.station_id < selected_station.station_id
                 )
             ):
                 selected_station = station
-                selected_distance = path_result.distance
+                selected_distance = distance
 
         return selected_station
 
@@ -189,25 +199,29 @@ class SimulationEngine:
 
         selected_request: tuple[Order, OrderLine, Shelf] | None = None
         selected_distance: int | None = None
+        distances = self.path_finder.find_distances(
+            robot.position,
+            {request[2].position for request in pending_required_shelves},
+        )
 
         for request in pending_required_shelves:
             shelf = request[2]
-            path_result = self.path_finder.find_path(robot.position, shelf.position)
-            if not path_result.found or path_result.distance is None:
+            distance = distances.get(shelf.position)
+            if distance is None:
                 continue
 
             if (
                 selected_request is None
                 or selected_distance is None
-                or path_result.distance < selected_distance
+                or distance < selected_distance
                 or (
-                    path_result.distance == selected_distance
+                    distance == selected_distance
                     and (shelf.shelf_id or "")
                     < (selected_request[2].shelf_id or "")
                 )
             ):
                 selected_request = request
-                selected_distance = path_result.distance
+                selected_distance = distance
 
         return selected_request
 
@@ -554,45 +568,86 @@ class SimulationEngine:
                 pending_required_shelves.append((order, order_line, shelf))
 
         completed_tasks: list[Task] = []
+        failed_tasks: list[Task] = []
 
-        while pending_required_shelves:
-            idle_robots = [
-                robot
-                for robot in self.warehouse.robots
-                if robot.status is RobotStatus.IDLE
-            ]
-            if not idle_robots:
-                raise RuntimeError("required shelves remain but no idle robots are available")
+        def schedule_available_tasks() -> None:
+            """Assign and schedule work for every currently available robot."""
 
-            progress_made = False
-            for robot in idle_robots:
-                if not pending_required_shelves:
-                    break
+            for robot in self.warehouse.robots:
+                if not self._robot_is_available(robot):
+                    continue
 
                 request = self._select_nearest_required_shelf(
                     robot,
                     pending_required_shelves,
                 )
                 if request is None:
-                    raise RuntimeError("required shelves remain but no shelf is reachable")
+                    continue
 
                 order, order_line, shelf = request
                 station = self.select_station(shelf.position)
                 if station is None:
-                    raise RuntimeError("required shelf has no reachable picking station")
-
-                task = self.create_task(order, order_line, robot, shelf, station)
-                self.execute_task(task)
-                if task.phase is not TaskPhase.COMPLETED:
                     raise RuntimeError(
-                        f"task failed for required shelf {shelf.shelf_id or shelf.position}"
+                        "required shelf has no reachable picking station"
                     )
 
+                task = self.create_task(order, order_line, robot, shelf, station)
+                self._register_active_task(task)
+                self._reserve_robot(task)
+                self._reserve_shelf(task.shelf_id)
                 pending_required_shelves.remove(request)
-                completed_tasks.append(task)
-                progress_made = True
+                self._schedule_task(task)
 
-            if not progress_made:
-                raise RuntimeError("simulation could not complete any required shelf task")
+        schedule_available_tasks()
+
+        while (
+            pending_required_shelves
+            or self.event_scheduler.pending_count() > 0
+            or self._active_tasks
+        ):
+            if self.event_scheduler.pending_count() == 0:
+                schedule_available_tasks()
+                if self.event_scheduler.pending_count() == 0:
+                    if pending_required_shelves:
+                        raise RuntimeError(
+                            "required shelves remain but no available robot can reach them"
+                        )
+                    break
+
+            next_event_time = self.event_scheduler.advance_time()
+            if next_event_time is None:
+                break
+
+            self.simulation_time = next_event_time
+            ready_tasks = self.event_scheduler.pop_ready_tasks(
+                self.simulation_time
+            )
+
+            for scheduled_task in ready_tasks:
+                task = scheduled_task.task
+                if not self._is_task_active(task.task_id):
+                    continue
+
+                self._execute_scheduled_phase(task)
+
+                if task.phase is TaskPhase.COMPLETED:
+                    self._remove_active_task(task.task_id)
+                    if task.robot_id is not None:
+                        self._release_robot(task.robot_id)
+                    self._release_shelf(task.shelf_id)
+                    completed_tasks.append(task)
+                elif task.phase is TaskPhase.FAILED:
+                    self._remove_active_task(task.task_id)
+                    if task.robot_id is not None:
+                        self._release_robot(task.robot_id)
+                    self._release_shelf(task.shelf_id)
+                    failed_tasks.append(task)
+
+            schedule_available_tasks()
+
+        if failed_tasks:
+            raise RuntimeError(
+                f"{len(failed_tasks)} required shelf task(s) failed"
+            )
 
         return completed_tasks

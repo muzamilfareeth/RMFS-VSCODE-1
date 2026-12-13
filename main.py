@@ -1,3 +1,5 @@
+import time
+
 from models.orders import Order, OrderLine
 from services.excel_loader import ExcelLoader
 from services.path_finder import PathFinder
@@ -5,6 +7,8 @@ from services.simulation_engine import SimulationEngine
 from simulation.reporting import SimulationReport
 from visualization.warehouse_visualizer import WarehouseVisualizer
 
+started_at = time.perf_counter()
+print("Loading warehouse layout...", flush=True)
 loader = ExcelLoader()
 warehouse = loader.load("data/static-area-splitup.xlsx")
 
@@ -18,6 +22,11 @@ picking_stations = [
 engine = SimulationEngine(warehouse, PathFinder(warehouse))
 
 if required_shelves and picking_stations:
+	print(
+		f"Running simulation for {len(required_shelves)} required shelves "
+		f"using {len(warehouse.robots)} robots...",
+		flush=True,
+	)
 	order_lines = [
 		OrderLine(
 			line_id=f"LINE-{index}",
@@ -30,10 +39,18 @@ if required_shelves and picking_stations:
 	]
 	order = Order(order_id="ORDER-1", lines=order_lines)
 	engine.run([order])
+	print(
+		f"Simulation completed in {time.perf_counter() - started_at:.2f} seconds.",
+		flush=True,
+	)
+else:
+	print("No required shelves or picking stations found; skipping simulation.", flush=True)
 
+print("Generating report...", flush=True)
 report = SimulationReport(engine.statistics, engine.simulation_time)
 report.print_report()
 
+print("Opening warehouse visualization...", flush=True)
 visualizer = WarehouseVisualizer(warehouse)
 
 visualizer.show()

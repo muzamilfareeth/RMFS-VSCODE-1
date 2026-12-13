@@ -55,6 +55,10 @@ class PathFinder:
         """Initialize a path finder for the given warehouse."""
 
         self.warehouse = warehouse
+        self._shelf_positions: frozenset[Position] = frozenset(
+            shelf.position for shelf in warehouse.shelves
+        )
+        self._path_cache: dict[tuple[Position, Position], PathResult] = {}
 
     def find_path(self, start: Position, goal: Position) -> PathResult:
         """Find the shortest walkable path from ``start`` to ``goal``.
@@ -67,8 +71,15 @@ class PathFinder:
         self._validate_position(start, "start")
         self._validate_position(goal, "goal")
 
+        cache_key = (start, goal)
+        cached_result = self._path_cache.get(cache_key)
+        if cached_result is not None:
+            return cached_result
+
         if start == goal:
-            return PathResult(found=True, path=(start,), distance=0)
+            result = PathResult(found=True, path=(start,), distance=0)
+            self._path_cache[cache_key] = result
+            return result
 
         queue: deque[Position] = deque([start])
         visited: set[Position] = {start}
@@ -86,15 +97,57 @@ class PathFinder:
 
                 if neighbor == goal:
                     path = self._reconstruct_path(parents, goal)
-                    return PathResult(
+                    result = PathResult(
                         found=True,
                         path=path,
                         distance=len(path) - 1,
                     )
-
+                    self._path_cache[cache_key] = result
+                    return result
                 queue.append(neighbor)
 
-        return PathResult(found=False, path=(), distance=None)
+        result = PathResult(found=False, path=(), distance=None)
+        self._path_cache[cache_key] = result
+        return result
+
+    def find_distances(
+        self,
+        start: Position,
+        goals: set[Position],
+    ) -> dict[Position, int]:
+        """Return shortest distances from ``start`` to reachable goals.
+
+        Shelf cells remain blocked while searching, but a shelf is included
+        when it is one of the requested goals. This lets callers find the
+        nearest shelf or station with one breadth-first search.
+        """
+
+        self._validate_position(start, "start")
+        if not goals:
+            return {}
+
+        distances: dict[Position, int] = {}
+        queue: deque[tuple[Position, int]] = deque([(start, 0)])
+        visited: set[Position] = {start}
+
+        if start in goals:
+            distances[start] = 0
+
+        while queue and len(distances) < len(goals):
+            current, current_distance = queue.popleft()
+            if current in self._shelf_positions and current != start:
+                continue
+
+            for neighbor in self._walkable_neighbors(current, goals):
+                if neighbor in visited:
+                    continue
+
+                visited.add(neighbor)
+                if neighbor in goals:
+                    distances[neighbor] = current_distance + 1
+                queue.append((neighbor, current_distance + 1))
+
+        return distances
 
     def is_walkable(self, position: Position, goal: Position | None = None) -> bool:
         """Return whether a position can be entered.
@@ -110,8 +163,7 @@ class PathFinder:
         if goal is not None and position == goal:
             return True
 
-        shelf_positions = {(shelf.row, shelf.column) for shelf in self.warehouse.shelves}
-        return position not in shelf_positions
+        return position not in self._shelf_positions
 
     def get_neighbors(self, position: Position, goal: Position | None = None) -> tuple[Position, ...]:
         """Return walkable orthogonal neighbors of ``position``.
@@ -129,6 +181,24 @@ class PathFinder:
             if self.is_walkable(neighbor, goal):
                 neighbors.append(neighbor)
 
+        return tuple(neighbors)
+
+    def _walkable_neighbors(
+        self,
+        position: Position,
+        goals: set[Position],
+    ) -> tuple[Position, ...]:
+        """Return neighbors that can be traversed during a distance search."""
+
+        row, column = position
+        neighbors: list[Position] = []
+        for row_offset, column_offset in self._DIRECTIONS:
+            neighbor = (row + row_offset, column + column_offset)
+            if not self._is_inside_warehouse(neighbor):
+                continue
+            if neighbor in self._shelf_positions and neighbor not in goals:
+                continue
+            neighbors.append(neighbor)
         return tuple(neighbors)
 
     def _is_inside_warehouse(self, position: Position) -> bool:
